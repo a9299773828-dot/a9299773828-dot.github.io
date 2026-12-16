@@ -30,10 +30,11 @@
 </div>
 <div class="row">
   <select id="model">
-    <option value="gpt-oss-20b">gpt-oss-20b</option>
+    <option value="gpt-oss-20b">gpt-oss-20b (запасная)</option>
   </select>
   <button class="clear" onclick="clearChat()">Очистить чат</button>
 </div>
+<p class="note">⏱️ Бесплатный режим: между вопросами лучше ждать ~15 секунд.</p>
 
 <script>
 const SYSTEM_PROMPT =
@@ -43,6 +44,12 @@ const SYSTEM_PROMPT =
 
 const API_URL = "https://text.pollinations.ai/openai/chat/completions";
 const MODELS_URL = "https://text.pollinations.ai/models";
+
+// Модели-запаски, если живой список не загрузился
+const FALLBACK_MODELS = ["gpt-oss-20b", "openai-fast", "openai"];
+
+// Приоритет: какую модель выбрать по умолчанию, если она есть в списке
+const PREFERRED = ["gpt-oss-20b", "openai", "openai-fast"];
 
 let history = [];
 
@@ -72,23 +79,38 @@ async function loadModels() {
     const list = await res.json();
     if (!Array.isArray(list) || !list.length) throw new Error("пустой список");
 
-    const textModels = list.filter(m =>
-      m.name &&
-      (!m.output_modalities || m.output_modalities.includes("text"))
-    ).slice(0, 15);
+    // только текстовые модели с именем
+    const names = list
+      .filter(m => m.name &&
+        (!m.output_modalities || m.output_modalities.includes("text")))
+      .map(m => m.name)
+      .slice(0, 15);
 
-    if (!textModels.length) throw new Error("нет текстовых моделей");
+    if (!names.length) throw new Error("нет текстовых моделей");
 
-    // старую строку gpt-oss-20b заменяем живыми моделями
     select.innerHTML = "";
-    for (const m of textModels) {
+
+    // сначала ставим приоритетные, потом остальные
+    const ordered = [
+      ...PREFERRED.filter(n => names.includes(n)),
+      ...names.filter(n => !PREFERRED.includes(n))
+    ];
+
+    for (const name of ordered) {
       const opt = document.createElement("option");
-      opt.value = m.name;
-      opt.textContent = m.name;
+      opt.value = name;
+      opt.textContent = name;
       select.appendChild(opt);
     }
   } catch (e) {
-    console.warn("Список моделей не загрузился:", e);
+    console.warn("Живой список не загрузился, ставлю запасные:", e);
+    select.innerHTML = "";
+    for (const name of FALLBACK_MODELS) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name + " (запасная)";
+      select.appendChild(opt);
+    }
   }
 }
 
@@ -171,6 +193,7 @@ async function askAI(q, bubble, cursorEl) {
     }
   }
 
+  // запасной вариант: ответ пришёл одним JSON-куском
   if (!fullText.trim()) {
     try {
       const data = JSON.parse(rawAll);
