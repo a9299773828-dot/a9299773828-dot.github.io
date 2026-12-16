@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Моя ИИ-помогалка</title>
+<style>
+  body { font-family: Arial, sans-serif; max-width: 650px; margin: 30px auto; background: #f4f6f8; }
+  h1 { text-align: center; color: #333; }
+  #chat { background: #fff; border-radius: 12px; padding: 15px; min-height: 300px; max-height: 480px; overflow-y: auto; }
+  .msg { margin: 8px 0; padding: 10px 14px; border-radius: 12px; max-width: 85%; white-space: pre-line; }
+  .user { background: #dcedc8; margin-left: auto; }
+  .ai  { background: #e3f2fd; }
+  .note { color: #888; font-size: 12px; margin-top: 6px; }
+  .cursor { display: inline-block; width: 8px; height: 14px; background: #4caf50; animation: blink 1s infinite; vertical-align: middle; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 8px; }
+  button { padding: 10px 18px; border: none; border-radius: 8px; background: #4caf50; color: #fff; cursor: pointer; }
+  button:disabled { background: #aaa; }
+  .clear { background: #f44336; font-size: 12px; padding: 6px 12px; }
+  select { padding: 8px; border: 1px solid #ccc; border-radius: 8px; max-width: 260px; }
+</style>
+</head>
+<body>
+<h1>🤖 Моя ИИ-помогалка</h1>
+<div id="chat"></div>
+<div class="row">
+  <input id="question" placeholder="Например: объясни масштаб">
+  <button id="btn" onclick="ask()">Спросить</button>
+</div>
+<div class="row">
+  <select id="model">
+    <option value="gpt-oss-20b">gpt-oss-20b</option>
+  </select>
+  <button class="clear" onclick="clearChat()">Очистить чат</button>
+</div>
+
+<script>
+const SYSTEM_PROMPT =
+  "Ты — дружелюбный помощник школьника 6 класса. " +
+  "Отвечай КРАТКО: 3–6 предложений, простыми словами, " +
+  "с одним коротким примером из жизни. Отвечай по-русски. Без вступлений.";
+
+const API_URL = "https://text.pollinations.ai/openai/chat/completions";
+const MODELS_URL = "https://text.pollinations.ai/models";
+
+let history = [];
+
+function chatBox() { return document.getElementById("chat"); }
+
+function addMsg(text, cls, note) {
+  const div = document.createElement("div");
+  div.className = "msg " + cls;
+  div.textContent = text;
+  if (note) {
+    const t = document.createElement("div");
+    t.className = "note";
+    t.textContent = note;
+    div.appendChild(t);
+  }
+  chatBox().appendChild(div);
+  chatBox().scrollTop = 999999;
+  return div;
+}
+
+// ===== ЖИВОЙ СПИСОК МОДЕЛЕЙ =====
+async function loadModels() {
+  const select = document.getElementById("model");
+  try {
+    const res = await fetch(MODELS_URL);
+    if (!res.ok) throw new Error("код " + res.status);
+    const list = await res.json();
+    if (!Array.isArray(list) || !list.length) throw new Error("пустой список");
+
+    const textModels = list.filter(m =>
+      m.name &&
+      (!m.output_modalities || m.output_modalities.includes("text"))
+    ).slice(0, 15);
+
+    if (!textModels.length) throw new Error("нет текстовых моделей");
+
+    // старую строку gpt-oss-20b заменяем живыми моделями
+    select.innerHTML = "";
+    for (const m of textModels) {
+      const opt = document.createElement("option");
+      opt.value = m.name;
+      opt.textContent = m.name;
+      select.appendChild(opt);
+    }
+  } catch (e) {
+    console.warn("Список моделей не загрузился:", e);
+  }
+}
+
+// ===== ЗАПАСНАЯ БАЗА (если сеть недоступна) =====
+const BASE = [
+  { keys: ["масштаб"], answer: "Масштаб показывает, во сколько раз расстояние на карте меньше реального.\nЗапись 1:100 значит: 1 см на плане = 100 см (1 м) в жизни.\nЧтобы найти реальное расстояние, умножь измеренное на второе число." },
+  { keys: ["постфикс"], answer: "Постфикс — часть слова после корня в самом конце слова.\nПримеры: -ся/-сь (учиться), -то, -либо, -нибудь (кто-то, что-либо)." },
+  { keys: ["местоимение"], answer: "Местоимение указывает на предмет, но не называет его.\nЛичные: я, ты, он, мы, вы, они. Притяжательные: мой, твой, наш. Возвратное: себя." },
+  { keys: ["гистограмма", "диаграмма"], answer: "Гистограмма — столбчатая диаграмма: высота столбика показывает количество чего-либо.\nСтолбики одинаковой ширины, между ними одинаковые промежутки." },
+  { keys: ["типы речи", "повествование", "рассуждение"], answer: "Типов речи три:\n1) Повествование — что произошло?\n2) Описание — какой предмет?\n3) Рассуждение — почему?" }
+];
+
+function tryBase(q) {
+  let best = null, score = 0;
+  for (const item of BASE) {
+    let s = 0;
+    for (const k of item.keys) if (q.toLowerCase().includes(k)) s += k.length;
+    if (s > score) { score = s; best = item; }
+  }
+  return best ? best.answer : null;
+}
+
+// ===== ЗАПРОС С ПОТОКОВОЙ ПЕЧАТЬЮ =====
+async function askAI(q, bubble, cursorEl) {
+  const model = document.getElementById("model").value;
+  history.push({ role: "user", content: q });
+
+  const res = await fetch(API_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: model,
+      stream: true,
+      referrer: "school-ai-helper",
+      messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history]
+    })
+  });
+
+  if (!res.ok) {
+    let detail = "";
+    try { detail = (await res.text()).slice(0, 300); } catch (e) {}
+    throw new Error("сервер ответил кодом " + res.status + (detail ? ": " + detail : ""));
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let rawAll = "";
+  let fullText = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    buffer += chunk;
+    rawAll += chunk;
+
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t) continue;
+      let payload = t;
+      if (t.startsWith("data:")) {
+        payload = t.slice(5).trim();
+        if (payload === "[DONE]") continue;
+      }
+      try {
+        const part = JSON.parse(payload);
+        const piece = part.choices?.[0]?.delta?.content
+                   || part.choices?.[0]?.message?.content || "";
+        if (piece) {
+          fullText += piece;
+          bubble.textContent = fullText;
+          bubble.appendChild(cursorEl);
+          chatBox().scrollTop = 999999;
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (!fullText.trim()) {
+    try {
+      const data = JSON.parse(rawAll);
+      fullText = data.choices?.[0]?.message?.content || "";
+    } catch (e) {}
+  }
+
+  if (!fullText.trim()) throw new Error("пустой ответ от сервера");
+  return fullText.trim();
+}
+
+let busy = false;
+
+async function ask() {
+  const input = document.getElementById("question");
+  const q = input.value.trim();
+  if (!q || busy) return;
+  busy = true;
+  const btn = document.getElementById("btn");
+  btn.disabled = true;
+  btn.textContent = "Думаю...";
+  addMsg(q, "user");
+  input.value = "";
+
+  const cursor = document.createElement("span");
+  cursor.className = "cursor";
+  const bubble = addMsg("", "ai", "");
+  bubble.appendChild(cursor);
+
+  try {
+    const text = await askAI(q, bubble, cursor);
+    cursor.remove();
+    bubble.textContent = text;
+    const note = document.createElement("div");
+    note.className = "note";
+    note.textContent = "🧠 Pollinations";
+    bubble.appendChild(note);
+    history.push({ role: "assistant", content: text });
+    if (history.length > 20) history = history.slice(-20);
+  } catch (e) {
+    cursor.remove();
+    bubble.textContent = "";
+    const local = tryBase(q);
+    if (local) {
+      bubble.textContent = local;
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = "📚 запасная база (сеть недоступна: " + e.message + ")";
+      bubble.appendChild(note);
+    } else {
+      bubble.textContent = "ИИ недоступен: " + e.message;
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = "⚠️ ошибка";
+      bubble.appendChild(note);
+    }
+  }
+
+  busy = false;
+  btn.disabled = false;
+  btn.textContent = "Спросить";
+  input.focus();
+}
+
+function clearChat() {
+  history = [];
+  document.getElementById("chat").innerHTML = "";
+  addMsg("Чат очищен. Спроси что-нибудь новое!", "ai");
+}
+
+document.getElementById("question").addEventListener("keydown", e => {
+  if (e.key === "Enter") ask();
+});
+
+addMsg("Привет! Я собственный ИИ 😎 Спроси тему — отвечу коротко и с примером.", "ai");
+
+loadModels();
+</script>
+</body>
+</html>
